@@ -1,0 +1,2 @@
+# Voting Rewards Token
+

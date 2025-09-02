@@ -9,6 +9,8 @@
 (define-constant ERR-INSUFFICIENT-BALANCE (err u105))
 (define-constant ERR-INVALID-AMOUNT (err u106))
 (define-constant ERR-PROPOSAL-EXISTS (err u107))
+(define-constant ERR-SELF-DELEGATION (err u108))
+(define-constant ERR-DELEGATION-NOT-ALLOWED (err u109))
 
 (define-data-var next-proposal-id uint u0)
 (define-data-var token-name (string-ascii 32) "VoteRewardToken")
@@ -29,6 +31,8 @@
         total-voters: uint,
         reward-per-vote: uint,
         status: (string-ascii 20),
+        weighted-yes-votes: uint,
+        weighted-no-votes: uint,
     }
 )
 
@@ -40,6 +44,7 @@
     {
         vote: bool,
         block-height: uint,
+        weight: uint,
     }
 )
 
@@ -51,6 +56,14 @@
 (define-map user-vote-count
     { user: principal }
     { count: uint }
+)
+
+(define-map delegations
+    { delegator: principal }
+    {
+        delegate: principal,
+        active: bool,
+    }
 )
 
 (define-read-only (get-name)
@@ -105,6 +118,42 @@
     }))
 )
 
+(define-read-only (get-vote-weight
+        (proposal-id uint)
+        (voter principal)
+    )
+    (match (map-get? votes {
+        proposal-id: proposal-id,
+        voter: voter,
+    })
+        vote-data (some (get weight vote-data))
+        none
+    )
+)
+
+(define-read-only (get-voting-power (user principal))
+    (let ((balance (ft-get-balance vote-reward-token user)))
+        (if (> balance u0)
+            balance
+            u1
+        )
+    )
+)
+
+(define-read-only (get-delegation (delegator principal))
+    (map-get? delegations { delegator: delegator })
+)
+
+(define-read-only (get-effective-delegate (user principal))
+    (match (map-get? delegations { delegator: user })
+        delegation-data (if (get active delegation-data)
+            (some (get delegate delegation-data))
+            none
+        )
+        none
+    )
+)
+
 (define-read-only (is-proposal-active (proposal-id uint))
     (match (map-get? proposals { proposal-id: proposal-id })
         proposal-data (and
@@ -121,7 +170,15 @@
             yes-votes: (get yes-votes proposal-data),
             no-votes: (get no-votes proposal-data),
             total-voters: (get total-voters proposal-data),
+            weighted-yes-votes: (get weighted-yes-votes proposal-data),
+            weighted-no-votes: (get weighted-no-votes proposal-data),
             winner: (if (> (get yes-votes proposal-data) (get no-votes proposal-data))
+                "yes"
+                "no"
+            ),
+            weighted-winner: (if (> (get weighted-yes-votes proposal-data)
+                    (get weighted-no-votes proposal-data)
+                )
                 "yes"
                 "no"
             ),
@@ -195,9 +252,104 @@
             total-voters: u0,
             reward-per-vote: reward-per-vote,
             status: "active",
+            weighted-yes-votes: u0,
+            weighted-no-votes: u0,
         })
         (var-set next-proposal-id (+ proposal-id u1))
         (ok proposal-id)
+    )
+)
+
+(define-public (delegate-voting-power (delegate principal))
+    (begin
+        (asserts! (not (is-eq tx-sender delegate)) ERR-SELF-DELEGATION)
+        (map-set delegations { delegator: tx-sender } {
+            delegate: delegate,
+            active: true,
+        })
+        (ok true)
+    )
+)
+
+(define-public (revoke-delegation)
+    (begin
+        (map-set delegations { delegator: tx-sender } {
+            delegate: tx-sender,
+            active: false,
+        })
+        (ok true)
+    )
+)
+
+(define-public (vote-as-delegate
+        (proposal-id uint)
+        (vote-choice bool)
+        (delegator principal)
+    )
+    (let (
+            (delegation (unwrap! (map-get? delegations { delegator: delegator })
+                ERR-DELEGATION-NOT-ALLOWED
+            ))
+            (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id })
+                ERR-INVALID-PROPOSAL
+            ))
+            (current-yes-votes (get yes-votes proposal))
+            (current-no-votes (get no-votes proposal))
+            (current-total-voters (get total-voters proposal))
+            (current-weighted-yes-votes (get weighted-yes-votes proposal))
+            (current-weighted-no-votes (get weighted-no-votes proposal))
+            (reward-amount (get reward-per-vote proposal))
+            (current-user-votes (get-user-vote-count delegator))
+            (voter-balance (ft-get-balance vote-reward-token delegator))
+            (vote-weight (if (> voter-balance u0)
+                voter-balance
+                u1
+            ))
+        )
+        (asserts! (is-eq tx-sender (get delegate delegation)) ERR-NOT-AUTHORIZED)
+        (asserts! (get active delegation) ERR-DELEGATION-NOT-ALLOWED)
+        (asserts! (is-proposal-active proposal-id) ERR-PROPOSAL-ENDED)
+        (asserts! (not (has-voted proposal-id delegator)) ERR-ALREADY-VOTED)
+
+        (map-set votes {
+            proposal-id: proposal-id,
+            voter: delegator,
+        } {
+            vote: vote-choice,
+            block-height: stacks-block-height,
+            weight: vote-weight,
+        })
+
+        (map-set proposals { proposal-id: proposal-id }
+            (merge proposal {
+                yes-votes: (if vote-choice
+                    (+ current-yes-votes u1)
+                    current-yes-votes
+                ),
+                no-votes: (if vote-choice
+                    current-no-votes
+                    (+ current-no-votes u1)
+                ),
+                weighted-yes-votes: (if vote-choice
+                    (+ current-weighted-yes-votes vote-weight)
+                    current-weighted-yes-votes
+                ),
+                weighted-no-votes: (if vote-choice
+                    current-weighted-no-votes
+                    (+ current-weighted-no-votes vote-weight)
+                ),
+                total-voters: (+ current-total-voters u1),
+            })
+        )
+
+        (map-set user-vote-count { user: delegator } { count: (+ current-user-votes u1) })
+
+        (and
+            (> reward-amount u0)
+            (try! (ft-mint? vote-reward-token reward-amount delegator))
+        )
+
+        (ok true)
     )
 )
 
@@ -212,8 +364,15 @@
             (current-yes-votes (get yes-votes proposal))
             (current-no-votes (get no-votes proposal))
             (current-total-voters (get total-voters proposal))
+            (current-weighted-yes-votes (get weighted-yes-votes proposal))
+            (current-weighted-no-votes (get weighted-no-votes proposal))
             (reward-amount (get reward-per-vote proposal))
             (current-user-votes (get-user-vote-count tx-sender))
+            (voter-balance (ft-get-balance vote-reward-token tx-sender))
+            (vote-weight (if (> voter-balance u0)
+                voter-balance
+                u1
+            ))
         )
         (asserts! (is-proposal-active proposal-id) ERR-PROPOSAL-ENDED)
         (asserts! (not (has-voted proposal-id tx-sender)) ERR-ALREADY-VOTED)
@@ -224,6 +383,7 @@
         } {
             vote: vote-choice,
             block-height: stacks-block-height,
+            weight: vote-weight,
         })
 
         (map-set proposals { proposal-id: proposal-id }
@@ -235,6 +395,14 @@
                 no-votes: (if vote-choice
                     current-no-votes
                     (+ current-no-votes u1)
+                ),
+                weighted-yes-votes: (if vote-choice
+                    (+ current-weighted-yes-votes vote-weight)
+                    current-weighted-yes-votes
+                ),
+                weighted-no-votes: (if vote-choice
+                    current-weighted-no-votes
+                    (+ current-weighted-no-votes vote-weight)
                 ),
                 total-voters: (+ current-total-voters u1),
             })

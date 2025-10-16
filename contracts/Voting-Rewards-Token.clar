@@ -11,12 +11,19 @@
 (define-constant ERR-PROPOSAL-EXISTS (err u107))
 (define-constant ERR-SELF-DELEGATION (err u108))
 (define-constant ERR-DELEGATION-NOT-ALLOWED (err u109))
+(define-constant ERR-COMMENT-NOT-FOUND (err u110))
+(define-constant ERR-ALREADY-RATED (err u111))
+(define-constant ERR-SELF-RATING (err u112))
+(define-constant ERR-COMMENT-TOO-LONG (err u113))
+(define-constant ERR-INVALID-RATING (err u114))
 
 (define-data-var next-proposal-id uint u0)
 (define-data-var token-name (string-ascii 32) "VoteRewardToken")
 (define-data-var token-symbol (string-ascii 10) "VRT")
 (define-data-var token-decimals uint u6)
 (define-data-var total-supply uint u0)
+(define-data-var next-comment-id uint u0)
+(define-data-var comment-reward-amount uint u100000)
 
 (define-map proposals
     { proposal-id: uint }
@@ -63,6 +70,42 @@
     {
         delegate: principal,
         active: bool,
+    }
+)
+
+;; Comment system data maps
+(define-map proposal-comments
+    { comment-id: uint }
+    {
+        proposal-id: uint,
+        commenter: principal,
+        content: (string-utf8 500),
+        block-height: uint,
+        thumbs-up: uint,
+        thumbs-down: uint,
+        total-ratings: uint,
+        reputation-score: uint,
+    }
+)
+
+(define-map comment-ratings
+    {
+        comment-id: uint,
+        rater: principal,
+    }
+    {
+        rating: bool,
+        block-height: uint,
+    }
+)
+
+(define-map user-comment-stats
+    { user: principal }
+    {
+        total-comments: uint,
+        total-thumbs-up: uint,
+        total-thumbs-down: uint,
+        reputation-points: uint,
     }
 )
 
@@ -152,6 +195,64 @@
         )
         none
     )
+)
+
+;; Comment system read-only functions
+(define-read-only (get-comment (comment-id uint))
+    (map-get? proposal-comments { comment-id: comment-id })
+)
+
+(define-read-only (get-comment-rating
+        (comment-id uint)
+        (rater principal)
+    )
+    (map-get? comment-ratings {
+        comment-id: comment-id,
+        rater: rater,
+    })
+)
+
+(define-read-only (get-user-comment-stats (user principal))
+    (default-to
+        {
+            total-comments: u0,
+            total-thumbs-up: u0,
+            total-thumbs-down: u0,
+            reputation-points: u0,
+        }
+        (map-get? user-comment-stats { user: user })
+    )
+)
+
+(define-read-only (get-next-comment-id)
+    (var-get next-comment-id)
+)
+
+(define-read-only (has-rated-comment
+        (comment-id uint)
+        (rater principal)
+    )
+    (is-some (map-get? comment-ratings {
+        comment-id: comment-id,
+        rater: rater,
+    }))
+)
+
+(define-read-only (get-comment-score (comment-id uint))
+    (match (map-get? proposal-comments { comment-id: comment-id })
+        comment-data (ok {
+            thumbs-up: (get thumbs-up comment-data),
+            thumbs-down: (get thumbs-down comment-data),
+            total-ratings: (get total-ratings comment-data),
+            net-score: (- (get thumbs-up comment-data) (get thumbs-down comment-data)),
+            reputation-score: (get reputation-score comment-data),
+        })
+        ERR-COMMENT-NOT-FOUND
+    )
+)
+
+(define-read-only (get-comment-reward-amount)
+    (var-get comment-reward-amount)
 )
 
 (define-read-only (is-proposal-active (proposal-id uint))
@@ -490,5 +591,155 @@
         (var-set token-name new-name)
         (var-set token-symbol new-symbol)
         (ok true)
+    )
+)
+
+;; Comment system public functions
+(define-public (add-comment
+        (proposal-id uint)
+        (content (string-utf8 500))
+    )
+    (let (
+            (comment-id (var-get next-comment-id))
+            (current-stats (get-user-comment-stats tx-sender))
+            (reward-amount (var-get comment-reward-amount))
+        )
+        (asserts! (is-some (map-get? proposals { proposal-id: proposal-id }))
+            ERR-INVALID-PROPOSAL
+        )
+        (asserts! (<= (len content) u500) ERR-COMMENT-TOO-LONG)
+        (asserts! (> (len content) u0) ERR-INVALID-AMOUNT)
+
+        (map-set proposal-comments { comment-id: comment-id } {
+            proposal-id: proposal-id,
+            commenter: tx-sender,
+            content: content,
+            block-height: stacks-block-height,
+            thumbs-up: u0,
+            thumbs-down: u0,
+            total-ratings: u0,
+            reputation-score: u0,
+        })
+
+        (map-set user-comment-stats { user: tx-sender }
+            (merge current-stats {
+                total-comments: (+ (get total-comments current-stats) u1),
+            })
+        )
+
+        (var-set next-comment-id (+ comment-id u1))
+
+        ;; Reward user for commenting
+        (and
+            (> reward-amount u0)
+            (try! (ft-mint? vote-reward-token reward-amount tx-sender))
+        )
+
+        (ok comment-id)
+    )
+)
+
+(define-public (rate-comment
+        (comment-id uint)
+        (rating bool)
+    )
+    (let (
+            (comment-data (unwrap! (map-get? proposal-comments { comment-id: comment-id })
+                ERR-COMMENT-NOT-FOUND
+            ))
+            (commenter (get commenter comment-data))
+            (current-commenter-stats (get-user-comment-stats commenter))
+            (current-rater-stats (get-user-comment-stats tx-sender))
+            (current-thumbs-up (get thumbs-up comment-data))
+            (current-thumbs-down (get thumbs-down comment-data))
+            (current-total-ratings (get total-ratings comment-data))
+            (current-reputation-score (get reputation-score comment-data))
+        )
+        (asserts! (not (is-eq tx-sender commenter)) ERR-SELF-RATING)
+        (asserts! (not (has-rated-comment comment-id tx-sender)) ERR-ALREADY-RATED)
+
+        ;; Record the rating
+        (map-set comment-ratings {
+            comment-id: comment-id,
+            rater: tx-sender,
+        } {
+            rating: rating,
+            block-height: stacks-block-height,
+        })
+
+        ;; Update comment statistics
+        (map-set proposal-comments { comment-id: comment-id }
+            (merge comment-data {
+                thumbs-up: (if rating
+                    (+ current-thumbs-up u1)
+                    current-thumbs-up
+                ),
+                thumbs-down: (if rating
+                    current-thumbs-down
+                    (+ current-thumbs-down u1)
+                ),
+                total-ratings: (+ current-total-ratings u1),
+                reputation-score: (if rating
+                    (+ current-reputation-score u10)
+                    (if (> current-reputation-score u5)
+                        (- current-reputation-score u5)
+                        u0
+                    )
+                ),
+            })
+        )
+
+        ;; Update commenter's statistics
+        (map-set user-comment-stats { user: commenter }
+            (merge current-commenter-stats {
+                total-thumbs-up: (if rating
+                    (+ (get total-thumbs-up current-commenter-stats) u1)
+                    (get total-thumbs-up current-commenter-stats)
+                ),
+                total-thumbs-down: (if rating
+                    (get total-thumbs-down current-commenter-stats)
+                    (+ (get total-thumbs-down current-commenter-stats) u1)
+                ),
+                reputation-points: (if rating
+                    (+ (get reputation-points current-commenter-stats) u10)
+                    (if (> (get reputation-points current-commenter-stats) u5)
+                        (- (get reputation-points current-commenter-stats) u5)
+                        (get reputation-points current-commenter-stats)
+                    )
+                ),
+            })
+        )
+
+        ;; Reward the commenter for receiving a positive rating
+        (and
+            rating
+            (try! (ft-mint? vote-reward-token u50000 commenter))
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (set-comment-reward-amount (new-amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (asserts! (> new-amount u0) ERR-INVALID-AMOUNT)
+        (var-set comment-reward-amount new-amount)
+        (ok true)
+    )
+)
+
+(define-public (claim-reputation-milestone-reward (milestone uint))
+    (let (
+            (user-stats (get-user-comment-stats tx-sender))
+            (reputation-points (get reputation-points user-stats))
+            (reward-amount (* milestone u250000))
+        )
+        (asserts! (> milestone u0) ERR-INVALID-AMOUNT)
+        (asserts! (<= milestone u10) ERR-INVALID-AMOUNT)
+        (asserts! (>= reputation-points (* milestone u100)) ERR-INSUFFICIENT-BALANCE)
+
+        (try! (ft-mint? vote-reward-token reward-amount tx-sender))
+        (ok reward-amount)
     )
 )

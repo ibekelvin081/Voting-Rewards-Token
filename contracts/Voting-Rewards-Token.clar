@@ -24,6 +24,7 @@
 (define-data-var total-supply uint u0)
 (define-data-var next-comment-id uint u0)
 (define-data-var comment-reward-amount uint u100000)
+(define-data-var quorum-bps uint u1000)
 
 (define-map proposals
     { proposal-id: uint }
@@ -213,13 +214,12 @@
 )
 
 (define-read-only (get-user-comment-stats (user principal))
-    (default-to
-        {
-            total-comments: u0,
-            total-thumbs-up: u0,
-            total-thumbs-down: u0,
-            reputation-points: u0,
-        }
+    (default-to {
+        total-comments: u0,
+        total-thumbs-up: u0,
+        total-thumbs-down: u0,
+        reputation-points: u0,
+    }
         (map-get? user-comment-stats { user: user })
     )
 )
@@ -284,6 +284,57 @@
                 "no"
             ),
         })
+        ERR-INVALID-PROPOSAL
+    )
+)
+
+(define-read-only (get-governance-params)
+    (ok { quorum-bps: (var-get quorum-bps) })
+)
+
+(define-public (set-quorum-bps (new-bps uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (asserts! (<= new-bps u10000) ERR-INVALID-AMOUNT)
+        (var-set quorum-bps new-bps)
+        (ok true)
+    )
+)
+
+(define-read-only (get-proposal-turnout-weight (proposal-id uint))
+    (match (map-get? proposals { proposal-id: proposal-id })
+        proposal-data (ok (+ (get weighted-yes-votes proposal-data)
+            (get weighted-no-votes proposal-data)
+        ))
+        ERR-INVALID-PROPOSAL
+    )
+)
+
+(define-read-only (meets-quorum (proposal-id uint))
+    (match (map-get? proposals { proposal-id: proposal-id })
+        proposal-data (let (
+                (turnout (+ (get weighted-yes-votes proposal-data)
+                    (get weighted-no-votes proposal-data)
+                ))
+                (supply (ft-get-supply vote-reward-token))
+                (bps (var-get quorum-bps))
+                (lhs (* turnout u10000))
+                (rhs (* supply bps))
+            )
+            (ok (>= lhs rhs))
+        )
+        ERR-INVALID-PROPOSAL
+    )
+)
+
+(define-read-only (is-proposal-passing (proposal-id uint))
+    (match (map-get? proposals { proposal-id: proposal-id })
+        proposal-data (match (meets-quorum proposal-id)
+            quorum-ok (ok (and quorum-ok (> (get weighted-yes-votes proposal-data)
+                (get weighted-no-votes proposal-data)
+            )))
+            err-code (err err-code)
+        )
         ERR-INVALID-PROPOSAL
     )
 )
@@ -622,9 +673,7 @@
         })
 
         (map-set user-comment-stats { user: tx-sender }
-            (merge current-stats {
-                total-comments: (+ (get total-comments current-stats) u1),
-            })
+            (merge current-stats { total-comments: (+ (get total-comments current-stats) u1) })
         )
 
         (var-set next-comment-id (+ comment-id u1))
@@ -656,7 +705,9 @@
             (current-reputation-score (get reputation-score comment-data))
         )
         (asserts! (not (is-eq tx-sender commenter)) ERR-SELF-RATING)
-        (asserts! (not (has-rated-comment comment-id tx-sender)) ERR-ALREADY-RATED)
+        (asserts! (not (has-rated-comment comment-id tx-sender))
+            ERR-ALREADY-RATED
+        )
 
         ;; Record the rating
         (map-set comment-ratings {
@@ -737,7 +788,9 @@
         )
         (asserts! (> milestone u0) ERR-INVALID-AMOUNT)
         (asserts! (<= milestone u10) ERR-INVALID-AMOUNT)
-        (asserts! (>= reputation-points (* milestone u100)) ERR-INSUFFICIENT-BALANCE)
+        (asserts! (>= reputation-points (* milestone u100))
+            ERR-INSUFFICIENT-BALANCE
+        )
 
         (try! (ft-mint? vote-reward-token reward-amount tx-sender))
         (ok reward-amount)

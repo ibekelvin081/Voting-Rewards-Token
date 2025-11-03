@@ -62,6 +62,6 @@ plan:
         - emulated-contract-publish:
             contract-name: Voting-Rewards-Token
             emulated-sender: ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
-            path: "contracts\\Voting-Rewards-Token.clar"
+            path: contracts/Voting-Rewards-Token.clar
             clarity-version: 3
       epoch: "3.1"
